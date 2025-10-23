@@ -15,14 +15,14 @@ import (
   "net/http"
   "os"
   "path/filepath"
+  "strconv"
   "strings"
   "time"
 )
 
-
 type RestrictedFileSystem struct {
-    FileSystem http.FileSystem
-    AllowSource bool
+  FileSystem  http.FileSystem
+  AllowSource bool
 }
 
 /* serve static files (development only) */
@@ -40,30 +40,35 @@ func staticFileServer(servePath string) http.Handler {
   })
 }
 
-
 func (rfs RestrictedFileSystem) Open(path string) (http.File, error) {
-  if strings.HasPrefix(path,"/src") && rfs.AllowSource==false { return rfs.BadRequest() }
+  if strings.HasPrefix(path, "/src") && rfs.AllowSource == false {
+    return rfs.BadRequest()
+  }
   f, err := rfs.FileSystem.Open(path)
-  if err != nil { return rfs.BadRequest() }
-
+  if err != nil {
+    return rfs.BadRequest()
+  }
   s, err := f.Stat()
-  if err != nil { return rfs.BadRequest() }
-
-  if !s.IsDir() { return f, nil }
-
+  if err != nil {
+    return rfs.BadRequest()
+  }
+  if !s.IsDir() {
+    return f, nil
+  }
   index := strings.TrimSuffix(path, "/") + "/index.html"
-  if _, err := rfs.FileSystem.Open(index); err != nil { return rfs.BadRequest() }
-
+  if _, err := rfs.FileSystem.Open(index); err != nil {
+    return rfs.BadRequest()
+  }
   return f, nil
 }
-
 
 func (rfs RestrictedFileSystem) BadRequest() (http.File, error) {
   f, err := rfs.FileSystem.Open("404.html")
-  if err != nil { return nil, err }
+  if err != nil {
+    return nil, err
+  }
   return f, nil
 }
-
 
 func makeSelfSignedCert() (tls.Certificate, error) {
   priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -105,7 +110,6 @@ func makeSelfSignedCert() (tls.Certificate, error) {
   return tls.X509KeyPair(certPEM, keyPEM)
 }
 
-
 func getCwd() string {
   if wd, err := os.Getwd(); err == nil {
     return wd
@@ -113,28 +117,30 @@ func getCwd() string {
   return "."
 }
 
-
-const HttpPort = 80
-const HttpsPort = 443
+const DefaultHTTPPort = 80
+const DefaultHTTPSPort = 443
 
 func SetupRoutes(mux *http.ServeMux) {
-  mux.Handle("/", staticFileServer("./static"))
+  mux.Handle("/", staticFileServer(getCwd()))
 }
 
-
-func listenHTTP(mux *http.ServeMux, errs chan<- error) {
-  log.Println("starting HTTP server")
-  errs <- http.ListenAndServe(fmt.Sprintf(":%v",HttpPort), mux)
+func listenHTTP(mux *http.ServeMux, port int, errs chan<- error) {
+  addr := fmt.Sprintf(":%v", port)
+  log.Printf("starting HTTP server on %s (serving %s)\n", addr, getCwd())
+  errs <- http.ListenAndServe(addr, mux)
 }
 
-func listenHTTPS(mux *http.ServeMux, errs chan<- error) {
-  log.Println("starting HTTPS server")
+func listenHTTPS(mux *http.ServeMux, port int, errs chan<- error) {
+  addr := fmt.Sprintf(":%v", port)
+  log.Printf("starting HTTPS server on %s (serving %s)\n", addr, getCwd())
+
   cert, err := makeSelfSignedCert()
-
-  if err != nil { log.Fatalf("cert: %v", err) }
+  if err != nil {
+    log.Fatalf("cert: %v", err)
+  }
 
   srv := &http.Server{
-    Addr:    fmt.Sprintf(":%v", HttpsPort),
+    Addr:    addr,
     Handler: mux,
     TLSConfig: &tls.Config{
       Certificates: []tls.Certificate{cert},
@@ -144,17 +150,99 @@ func listenHTTPS(mux *http.ServeMux, errs chan<- error) {
   errs <- srv.ListenAndServeTLS("", "")
 }
 
+type ServerConfig struct {
+  EnableHTTP  bool
+  HTTPPort    int
+  EnableHTTPS bool
+  HTTPSPort   int
+}
 
+func parseArgs(args []string) ServerConfig {
+  cfg := ServerConfig{
+    EnableHTTP:  true,
+    HTTPPort:    DefaultHTTPPort,
+    EnableHTTPS: true,
+    HTTPSPort:   DefaultHTTPSPort,
+  }
+  if len(args) == 0 {
+    return cfg // default: both on defaults
+  }
+
+  // If any args are present, start from “nothing” and only enable per tokens provided.
+  cfg.EnableHTTP, cfg.EnableHTTPS = false, false
+
+  for _, raw := range args {
+    token := strings.ToLower(strings.TrimSpace(raw))
+    if token == "" {
+      continue
+    }
+    parts := strings.SplitN(token, ":", 2)
+    name := parts[0]
+    var portStr string
+    if len(parts) == 2 {
+      portStr = parts[1]
+    }
+
+    switch name {
+    case "http":
+      cfg.EnableHTTP = true
+      if portStr != "" {
+        p, err := parsePort(portStr)
+        if err != nil {
+          log.Fatalf("invalid http port %q: %v", portStr, err)
+        }
+        cfg.HTTPPort = p
+      } else {
+        cfg.HTTPPort = DefaultHTTPPort
+      }
+    case "https":
+      cfg.EnableHTTPS = true
+      if portStr != "" {
+        p, err := parsePort(portStr)
+        if err != nil {
+          log.Fatalf("invalid https port %q: %v", portStr, err)
+        }
+        cfg.HTTPSPort = p
+      } else {
+        cfg.HTTPSPort = DefaultHTTPSPort
+      }
+    default:
+      log.Fatalf("unknown argument %q (use http[:PORT] and/or https[:PORT])", raw)
+    }
+  }
+
+  // If user explicitly passed only one token, the other remains disabled — as intended.
+  return cfg
+}
+
+func parsePort(s string) (int, error) {
+  p, err := strconv.Atoi(s)
+  if err != nil {
+    return 0, err
+  }
+  if p <= 0 || p > 65535 {
+    return 0, fmt.Errorf("port out of range: %d", p)
+  }
+  return p, nil
+}
 
 func main() {
-  log.Println(getCwd());
+  cfg := parseArgs(os.Args[1:])
   mux := http.NewServeMux()
   SetupRoutes(mux)
-  errs := make(chan error)
-  go listenHTTP(mux, errs)
 
+  errs := make(chan error, 2)
 
+  if cfg.EnableHTTP {
+    go listenHTTP(mux, cfg.HTTPPort, errs)
+  }
+  if cfg.EnableHTTPS {
+    go listenHTTPS(mux, cfg.HTTPSPort, errs)
+  }
 
-  go listenHTTPS(mux, errs)
-  log.Println("main",fmt.Sprintf("%v",<-errs))
+  if !cfg.EnableHTTP && !cfg.EnableHTTPS {
+    log.Fatal("nothing to serve: specify http[:PORT] and/or https[:PORT]")
+  }
+
+  log.Println("main", fmt.Sprintf("%v", <-errs))
 }
